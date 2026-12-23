@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Private reverse-share upload ownership
@@ -13,6 +13,8 @@ would prevent anonymous uploads; preserving unrestricted owner operations after
 completion would defeat the recipient's privacy setting.
 
 ## Decision
+
+Approved by the service owner on 2026-12-23.
 
 For anonymous private reverse shares, the matching reverse-share token permits
 owner operations while `uploadLocked` is false. Once completed, owner operations
