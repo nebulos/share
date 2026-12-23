@@ -35,7 +35,7 @@ export class FileSecurityGuard extends ShareSecurityGuard {
 
     const share = await this._prisma.share.findUnique({
       where: { id: shareId },
-      include: { security: true },
+      include: { security: true, reverseShare: true },
     });
 
     // If there is no share token the user requests a file directly
@@ -56,6 +56,10 @@ export class FileSecurityGuard extends ShareSecurityGuard {
           "Maximum views exceeded",
           "share_max_views_exceeded",
         );
+      }
+
+      if (share.reverseShare && !share.reverseShare.publicAccess) {
+        await this.checkReverseShareAccess(context, share);
       }
 
       await this._shareService.increaseViewCount(share);
