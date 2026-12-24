@@ -2,5 +2,12 @@
   "extends": ["eslint:recommended", "plugin:@typescript-eslint/recommended"],
   "parser": "@typescript-eslint/parser",
   "plugins": ["@typescript-eslint"],
+  "overrides": [
+    {
+      "files": ["test/*.test.cjs"],
+      "env": { "node": true, "es2021": true },
+      "rules": { "@typescript-eslint/no-require-imports": "off" }
+    }
+  ],
   "root": true
 }

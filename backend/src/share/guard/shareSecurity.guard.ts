@@ -10,7 +10,7 @@ import { PrismaService } from "src/prisma/prisma.service";
 import { ShareService } from "src/share/share.service";
 import { ConfigService } from "src/config/config.service";
 import { JwtGuard } from "src/auth/guard/jwt.guard";
-import { User } from "@prisma/client";
+import { ReverseShare, Share, User } from "@prisma/client";
 
 @Injectable()
 export class ShareSecurityGuard extends JwtGuard {
@@ -58,6 +58,15 @@ export class ShareSecurityGuard extends JwtGuard {
         "share_token_required",
       );
 
+    await this.checkReverseShareAccess(context, share);
+    return true;
+  }
+
+  protected async checkReverseShareAccess(
+    context: ExecutionContext,
+    share: Share & { reverseShare: ReverseShare | null },
+  ): Promise<void> {
+    const request: Request = context.switchToHttp().getRequest();
     // Run the JWTGuard to set the user
     await super.canActivate(context);
     const user = request.user as User;
@@ -73,7 +82,5 @@ export class ShareSecurityGuard extends JwtGuard {
         "Only reverse share creator can access this share",
         "private_share",
       );
-
-    return true;
   }
 }

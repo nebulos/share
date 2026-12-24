@@ -1,5 +1,7 @@
 import {
   BadRequestException,
+  HttpException,
+  HttpStatus,
   Injectable,
   InternalServerErrorException,
   NotFoundException,
@@ -27,17 +29,20 @@ import { Readable } from "stream";
 import { validate as isValidUUID } from "uuid";
 import * as archiver from "archiver";
 
+interface MultipartUpload {
+  uploadId: string;
+  shareId: string;
+  key: string;
+  bucketName: string;
+  size: number;
+  parts: Array<{ ETag: string | undefined; PartNumber: number }>;
+}
+
 @Injectable()
 export class S3FileService {
   private readonly logger = new Logger(S3FileService.name);
 
-  private multipartUploads: Record<
-    string,
-    {
-      uploadId: string;
-      parts: Array<{ ETag: string | undefined; PartNumber: number }>;
-    }
-  > = {};
+  private multipartUploads: Record<string, MultipartUpload> = {};
 
   constructor(
     private prisma: PrismaService,
@@ -56,7 +61,47 @@ export class S3FileService {
       throw new BadRequestException("Invalid file ID format");
     }
 
+    const share = await this.prisma.share.findUnique({
+      where: { id: shareId },
+      include: { files: true, reverseShare: true },
+    });
+    let multipartUpload: MultipartUpload | undefined =
+      this.multipartUploads[file.id];
+    if (multipartUpload && multipartUpload.shareId !== shareId)
+      throw new BadRequestException("Upload belongs to a different share");
+    if (!share) {
+      await this.abortMultipartUpload(file.id, multipartUpload);
+      throw new NotFoundException("Share not found");
+    }
+    if (share.uploadLocked) {
+      await this.abortMultipartUpload(file.id, multipartUpload);
+      throw new BadRequestException("Share is already completed");
+    }
+
+    // A first-chunk retry replaces the old upload only after cleanup succeeds.
+    if (chunk.index === 0) {
+      await this.abortMultipartUpload(file.id, multipartUpload);
+      multipartUpload = undefined;
+    }
+
     const buffer = Buffer.from(data, "base64");
+    const fileSizeSum = share.files.reduce(
+      (sum, file) => sum + parseInt(file.size),
+      0,
+    );
+    const shareSize =
+      fileSizeSum + (multipartUpload?.size ?? 0) + buffer.byteLength;
+    if (
+      shareSize > this.config.get("share.maxSize") ||
+      (share.reverseShare?.maxShareSize &&
+        shareSize > parseInt(share.reverseShare.maxShareSize))
+    ) {
+      await this.abortMultipartUpload(file.id, multipartUpload);
+      throw new HttpException(
+        "Max share size exceeded",
+        HttpStatus.PAYLOAD_TOO_LARGE,
+      );
+    }
     const key = `${this.getS3Path()}${shareId}/${file.name}`;
     const bucketName = this.config.get("s3.bucketName");
     const s3Instance = this.getS3Instance();
@@ -77,14 +122,18 @@ export class S3FileService {
         }
 
         // Store the uploadId and parts list in memory
-        this.multipartUploads[file.id] = {
+        multipartUpload = {
           uploadId,
+          shareId,
+          key,
+          bucketName,
+          size: 0,
           parts: [],
         };
+        this.multipartUploads[file.id] = multipartUpload;
       }
 
-      // Get the ongoing multipart upload
-      const multipartUpload = this.multipartUploads[file.id];
+      // Keep using this request's session even if another request replaces it.
       if (!multipartUpload) {
         throw new InternalServerErrorException(
           "Multipart upload session not found.",
@@ -106,6 +155,8 @@ export class S3FileService {
         }),
       );
 
+      multipartUpload.size += buffer.byteLength;
+
       // Store the ETag and PartNumber for later completion
       multipartUpload.parts.push({
         ETag: uploadPartResponse.ETag,
@@ -126,26 +177,12 @@ export class S3FileService {
         );
 
         // Remove the completed upload from memory
-        delete this.multipartUploads[file.id];
+        if (this.multipartUploads[file.id] === multipartUpload)
+          delete this.multipartUploads[file.id];
       }
     } catch (error) {
-      // Abort the multipart upload if it fails
-      const multipartUpload = this.multipartUploads[file.id];
-      if (multipartUpload) {
-        try {
-          await s3Instance.send(
-            new AbortMultipartUploadCommand({
-              Bucket: bucketName,
-              Key: key,
-              UploadId: multipartUpload.uploadId,
-            }),
-          );
-        } catch (abortError) {
-          console.error("Error aborting multipart upload:", abortError);
-        }
-        delete this.multipartUploads[file.id];
-      }
       this.logger.error(error);
+      await this.abortMultipartUpload(file.id, multipartUpload);
       throw new Error("Multipart upload failed. The upload has been aborted.");
     }
 
@@ -166,10 +203,41 @@ export class S3FileService {
     return file;
   }
 
+  private async abortMultipartUpload(
+    fileId: string,
+    upload: MultipartUpload | undefined,
+  ): Promise<void> {
+    if (!upload) return;
+    try {
+      await this.getS3Instance().send(
+        new AbortMultipartUploadCommand({
+          Bucket: upload.bucketName,
+          Key: upload.key,
+          UploadId: upload.uploadId,
+        }),
+      );
+    } catch (error) {
+      if (!(error instanceof Error && error.name === "NoSuchUpload")) {
+        this.logger.error(
+          "Failed to abort multipart upload",
+          error instanceof Error ? error.name : "UnknownError",
+        );
+        // Keep the session and block replacement until cleanup succeeds.
+        throw new InternalServerErrorException(
+          "Failed to abort multipart upload",
+        );
+      }
+    }
+    if (this.multipartUploads[fileId] === upload)
+      delete this.multipartUploads[fileId];
+  }
+
   async get(shareId: string, fileId: string): Promise<File> {
-    const fileName = (
-      await this.prisma.file.findUnique({ where: { id: fileId } })
-    ).name;
+    const fileMetaData = await this.prisma.file.findUnique({
+      where: { id: fileId, shareId },
+    });
+    if (!fileMetaData) throw new NotFoundException("File not found");
+    const fileName = fileMetaData.name;
 
     const s3Instance = this.getS3Instance();
     const key = `${this.getS3Path()}${shareId}/${fileName}`;
@@ -197,7 +265,7 @@ export class S3FileService {
 
   async remove(shareId: string, fileId: string) {
     const fileMetaData = await this.prisma.file.findUnique({
-      where: { id: fileId },
+      where: { id: fileId, shareId },
     });
 
     if (!fileMetaData) throw new NotFoundException("File not found");

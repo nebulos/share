@@ -126,7 +126,7 @@ export class ShareService {
     await archive.finalize();
   }
 
-  async complete(id: string, reverseShareToken?: string) {
+  async complete(id: string) {
     const share = await this.prisma.share.findUnique({
       where: { id },
       include: {
@@ -179,7 +179,7 @@ export class ShareService {
 
     if (share.reverseShare) {
       await this.prisma.reverseShare.update({
-        where: { token: reverseShareToken },
+        where: { id: share.reverseShare.id },
         data: { remainingUses: { decrement: 1 } },
       });
     }

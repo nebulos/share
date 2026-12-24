@@ -120,7 +120,7 @@ export class LocalFileService {
 
   async get(shareId: string, fileId: string) {
     const fileMetaData = await this.prisma.file.findUnique({
-      where: { id: fileId },
+      where: { id: fileId, shareId },
     });
 
     if (!fileMetaData) throw new NotFoundException("File not found");
@@ -139,7 +139,7 @@ export class LocalFileService {
 
   async remove(shareId: string, fileId: string) {
     const fileMetaData = await this.prisma.file.findUnique({
-      where: { id: fileId },
+      where: { id: fileId, shareId },
     });
 
     if (!fileMetaData) throw new NotFoundException("File not found");

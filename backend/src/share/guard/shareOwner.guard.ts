@@ -29,7 +29,7 @@ export class ShareOwnerGuard extends JwtGuard {
 
     const share = await this.prisma.share.findUnique({
       where: { id: shareId },
-      include: { security: true },
+      include: { security: true, reverseShare: true },
     });
 
     if (!share) throw new NotFoundException("Share not found");
@@ -40,6 +40,20 @@ export class ShareOwnerGuard extends JwtGuard {
 
     // If the user is an admin, allow access
     if (user?.isAdmin) return true;
+
+    // Anonymous private uploads are editable with the upload capability only
+    // until completion; afterwards only the reverse-share creator owns them.
+    if (
+      !share.creatorId &&
+      share.reverseShare &&
+      !share.reverseShare.publicAccess
+    ) {
+      return (
+        user?.id === share.reverseShare.creatorId ||
+        (!share.uploadLocked &&
+          request.cookies.reverse_share_token === share.reverseShare.token)
+      );
+    }
 
     // If it's a anonymous share, allow access
     if (!share.creatorId) return true;
